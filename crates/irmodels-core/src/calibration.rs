@@ -9,21 +9,8 @@ fn b(a: f64, t: f64) -> f64 {
     }
 }
 
-/// Normal CDF by integrating the density after factoring out exp(-x²/2).
-fn phi(x: f64) -> f64 {
-    if x.abs() >= 8.5 {
-        return if x > 0. { 1. } else { 0. };
-    }
-    let mut term = x;
-    let mut sum = x;
-    for i in 1..150 {
-        term *= x * x / (2 * i + 1) as f64;
-        sum += term;
-        if term.abs() < 1e-17 {
-            break;
-        }
-    }
-    (0.5 + sum * (-0.5 * x * x).exp() / (2. * std::f64::consts::PI).sqrt()).clamp(0., 1.)
+pub(crate) fn phi(x: f64) -> f64 {
+    0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
 
 #[derive(Clone, Copy)]
@@ -42,17 +29,25 @@ pub struct European {
 impl European {
     pub fn new(m: G2, c: &Curve, dates: &[f64], strike: f64, payer: bool) -> Result<Self> {
         m.validate()?;
+        let m = m.reduced();
         if dates.len() < 2
-            || !(dates[0] > 0. && strike >= 0. && strike.is_finite())
+            || !(dates[0] >= 0. && strike.is_finite())
             || dates.windows(2).any(|d| !d[1].is_finite() || d[1] <= d[0])
         {
-            return Err("expected increasing positive dates and nonnegative strike");
+            return Err("expected increasing nonnegative dates and finite strike");
         }
         let t = dates[0];
         let discount = c.df(t);
+        if !(discount > 0. && discount.is_finite()) {
+            return Err("invalid expiry discount");
+        }
         let sx = m.sigma * b(2. * m.a, t).sqrt();
         let sy = m.eta * b(2. * m.b, t).sqrt();
-        let proj = m.rho * m.sigma * m.eta * b(m.a + m.b, t) / sx;
+        let proj = if sx == 0. {
+            0.
+        } else {
+            m.rho * m.sigma * m.eta * b(m.a + m.b, t) / sx
+        };
         let residual = (sy * sy - proj * proj).max(0.).sqrt();
         let mut flows = Vec::with_capacity(dates.len() - 1);
         for (i, d) in dates.windows(2).enumerate() {
@@ -60,17 +55,16 @@ impl European {
             let u = sx * b(m.a, tenor) + proj * b(m.b, tenor);
             let v = residual * b(m.b, tenor);
             let amount = strike * (d[1] - d[0]) + f64::from(i + 2 == dates.len());
+            if amount == 0. {
+                continue;
+            }
             let w = amount * c.df(d[1]) / discount * (-0.5 * (u * u + v * v)).exp();
-            if !w.is_finite() || !(v > 0. && v.is_finite()) {
+            if !(w != 0. && w.is_finite() && u.is_finite() && v.is_finite()) {
                 return Err("degenerate bond loading");
             }
-            if w > 0. {
-                flows.push(Flow { w, u, v });
-            }
+            flows.push(Flow { w, u, v });
         }
-        if flows.is_empty() {
-            return Err("bond underflow");
-        }
+
         Ok(Self {
             flows,
             discount,
@@ -83,7 +77,9 @@ impl European {
         let n = nodes.len();
         if n == 0
             || work.len() / n <= self.flows.len()
-            || nodes.iter().any(|&(x, w)| !x.is_finite() || !w.is_finite())
+            || nodes
+                .iter()
+                .any(|&(x, w)| !x.is_finite() || !w.is_finite() || w < 0.)
         {
             return Err("invalid quadrature workspace");
         }
@@ -92,6 +88,9 @@ impl European {
             for (out, &(y, _)) in values.iter_mut().zip(nodes) {
                 *out = (-f.v * y).exp();
             }
+        }
+        if ys[..n * self.flows.len()].iter().any(|v| !v.is_finite()) {
+            return Err("nonfinite tensor loading");
         }
         let mut sum = 0.;
         for &(x, wx) in nodes {
@@ -117,6 +116,9 @@ impl European {
                 }
             }
             for (&p, &(_, wy)) in row.iter().zip(nodes) {
+                if !p.is_finite() {
+                    return Err("nonfinite tensor payoff");
+                }
                 sum += wx * wy * (self.sign * (1. - p)).max(0.);
             }
         }
@@ -128,12 +130,45 @@ impl European {
         }
     }
     pub fn price(&self) -> Result<f64> {
+        // If the final redemption is nonpositive the payer always exercises.
+        if self.flows.iter().all(|f| f.w < 0.) {
+            let value = self
+                .flows
+                .iter()
+                .map(|f| f.w * (0.5 * (f.u * f.u + f.v * f.v)).exp())
+                .sum::<f64>();
+            let price = self.discount * (1. - value);
+            if !price.is_finite() {
+                return Err("nonfinite redemption");
+            }
+            return Ok(if self.sign > 0. { price } else { 0. });
+        }
+        let f = self.flows[0];
+        if self.flows.iter().all(|f| f.u == 0. && f.v == 0.) {
+            let pv = self.flows.iter().map(|z| z.w).sum::<f64>();
+            if !pv.is_finite() {
+                return Err("nonfinite cash flows");
+            }
+            return Ok(self.discount * (self.sign * (1. - pv)).max(0.));
+        }
+        if self.flows.len() == 1 {
+            let s = f.u.hypot(f.v);
+            let h = f.w.ln() / s;
+            let forward = f.w * (0.5 * s * s).exp();
+            let pv = self.discount
+                * self.sign
+                * (phi(-self.sign * h) - forward * phi(-self.sign * (h + s)));
+            if !pv.is_finite() {
+                return Err("nonfinite bond option");
+            }
+            return Ok(pv.max(0.));
+        }
         // Align the conditioning direction with the bisector of the shortest
         // and longest bond loadings. Their angle is monotone in maturity.
         let angle = |f: &Flow| f.u.atan2(f.v);
         let (sin, cos) =
             (0.5 * (angle(&self.flows[0]) + angle(self.flows.last().unwrap()))).sin_cos();
-        let rotated: Vec<_> = self
+        let mut rotated: Vec<_> = self
             .flows
             .iter()
             .map(|f| Flow {
@@ -142,6 +177,20 @@ impl European {
                 v: sin * f.u + cos * f.v,
             })
             .collect();
+        // Signed coupons still have a single exercise boundary when the
+        // positive redemption has the largest loading. Divide by its exponential
+        // to see the remaining terms are monotone. The original residual axis
+        // has increasing loadings even if the rotated axis does not.
+        if f.w < 0.
+            && rotated
+                .iter()
+                .any(|g| g.v < 0. || g.v > rotated.last().unwrap().v)
+        {
+            rotated.copy_from_slice(&self.flows);
+        }
+        if f.w < 0. && rotated.last().unwrap().v <= 0. {
+            return Err("signed coupons need a nondegenerate conditioning direction");
+        }
         let mut work = vec![0.; self.flows.len()];
         let mut total = 0.;
         // Conditional exercise is monotone in the independent residual.
@@ -181,7 +230,7 @@ impl European {
                         hi = y
                     }
                     let next = y + (p - 1.) / slope;
-                    y = if next > lo && next < hi {
+                    y = if slope > 0. && next > lo && next < hi {
                         next
                     } else {
                         (lo + hi) * 0.5
@@ -215,6 +264,10 @@ pub struct Quote {
 pub struct Fit {
     pub model: G2,
     pub weighted_rmse: f64,
+    /// Rank of the undamped weighted Jacobian at the fitted parameters.
+    pub rank: usize,
+    /// Pricing errors multiplied by the square root of normalized quote weights.
+    pub residuals: Vec<f64>,
     pub iterations: usize,
     pub converged: bool,
 }
@@ -226,28 +279,6 @@ fn decode(x: [f64; 5]) -> G2 {
         eta: x[3].exp(),
         rho: x[4].tanh(),
     }
-}
-fn solve(mut a: [[f64; 6]; 5]) -> [f64; 5] {
-    for i in 0..5 {
-        let k = (i..5)
-            .max_by(|&j, &k| a[j][i].abs().total_cmp(&a[k][i].abs()))
-            .unwrap();
-        a.swap(i, k);
-        let d = a[i][i];
-        for v in &mut a[i][i..] {
-            *v /= d;
-        }
-        let pivot = a[i];
-        for (k, row) in a.iter_mut().enumerate() {
-            if k != i {
-                let w = row[i];
-                for (v, p) in row.iter_mut().zip(pivot) {
-                    *v -= w * p;
-                }
-            }
-        }
-    }
-    std::array::from_fn(|i| a[i][5])
 }
 /// Levenberg-Marquardt in log and Fisher coordinates. Free mask order a,b,sigma,eta,rho.
 pub fn calibrate(
@@ -298,53 +329,67 @@ pub fn calibrate(
             })
             .collect()
     };
-    let norm = |r: &[f64]| r.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let norm = |r: &[f64]| r.iter().fold(0_f64, |v, x| v.hypot(*x));
     let mut r = residual(x)?;
-    let mut damping = 1e-3;
+    let mut damping = 1e-3_f64;
     let mut iterations = 0;
-    while iterations < limit && norm(&r) > tolerance {
+    let mut jac = vec![[0.; 5]; r.len() + 5];
+    let mut rhs = vec![0.; r.len() + 5];
+    let mut system = jac.clone();
+    let mut refresh = true;
+    loop {
+        if refresh {
+            jac.fill([0.; 5]);
+            for j in 0..5 {
+                if free[j] {
+                    let mut z = x;
+                    z[j] += 1e-5;
+                    let up = residual(z)?;
+                    z[j] -= 2e-5;
+                    let down = residual(z)?;
+                    for i in 0..r.len() {
+                        jac[i][j] = (up[i] - down[i]) / 2e-5;
+                    }
+                }
+            }
+            refresh = false;
+        }
+        let error = norm(&r);
+        if !error.is_finite() || jac.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("nonfinite calibration system");
+        }
+        if iterations >= limit || error <= tolerance || damping > 1e12 {
+            break;
+        }
         iterations += 1;
-        let mut jac = vec![[0.; 5]; r.len()];
         for j in 0..5 {
             if free[j] {
-                let mut z = x;
-                z[j] += 1e-5;
-                let up = residual(z)?;
-                z[j] -= 2e-5;
-                let down = residual(z)?;
-                for i in 0..r.len() {
-                    jac[i][j] = (up[i] - down[i]) / 2e-5;
-                }
+                let scale = jac[..r.len()].iter().fold(0_f64, |s, row| s.hypot(row[j]));
+                jac[r.len() + j][j] = damping.sqrt() * scale.max(1e-7);
             }
         }
-        let mut a = [[0.; 6]; 5];
-        for (row, e) in jac.iter().zip(&r) {
-            for i in 0..5 {
-                for j in 0..5 {
-                    a[i][j] += row[i] * row[j];
-                }
-                a[i][5] -= row[i] * e;
-            }
+        rhs.fill(0.);
+        for (v, e) in rhs.iter_mut().zip(&r) {
+            *v = -*e;
         }
-        for (i, row) in a.iter_mut().enumerate() {
-            row[i] += damping * row[i].max(1e-14);
-        }
-        let dx = solve(a);
+        system.copy_from_slice(&jac);
+        let (dx, _) = crate::mc::solve(&mut system, &mut rhs);
         let trial = std::array::from_fn(|i| x[i] + dx[i].clamp(-1., 1.));
         if let Ok(next) = residual(trial) {
             if norm(&next) < norm(&r) {
                 x = trial;
                 r = next;
+                refresh = true;
                 damping = (damping / 3.).max(1e-12);
                 continue;
             }
         }
         damping *= 10.;
-        if damping > 1e12 {
-            break;
-        }
     }
+    let (_, rank) = crate::mc::solve(&mut jac[..r.len()], &mut rhs[..r.len()]);
     Ok(Fit {
+        rank,
+        residuals: r.clone(),
         model: decode(x),
         weighted_rmse: norm(&r),
         iterations,

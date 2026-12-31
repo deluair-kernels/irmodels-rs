@@ -82,7 +82,7 @@ impl Fmm {
         let delta: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).collect();
         let mut initial = Vec::with_capacity(times.len());
         for (i, &d) in delta.iter().enumerate() {
-            let f = (df[i] / df[i + 1] - 1.) / d;
+            let f = (df[i] - df[i + 1]) / df[i + 1] / d;
             if d * sabr.shift >= 1. || f + sabr.shift <= 0. || !(f + sabr.shift).is_finite() {
                 return Err(
                     "shift must keep initial shifted rates and all accrual factors positive",
@@ -125,11 +125,14 @@ impl Model for Fmm {
     fn swap(&self, i: usize, end: usize, s: &[f64]) -> (f64, f64) {
         let mut annuity = 0.;
         let mut inverse = 1.;
+        let mut floating = 0.;
         for (&delta, &rate) in self.delta[i..end].iter().zip(&s[i..end]) {
             inverse *= 1. + delta * rate;
-            annuity += delta / inverse;
+            let pv = delta / inverse;
+            annuity += pv;
+            floating += rate * pv;
         }
-        ((1. - 1. / inverse) / annuity, annuity)
+        (floating / annuity, annuity)
     }
     fn deflator(&self, i: usize, state: &[f64]) -> f64 {
         self.terminal / self.bond(i, self.delta.len(), state)

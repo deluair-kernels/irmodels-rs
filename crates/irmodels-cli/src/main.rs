@@ -1,28 +1,41 @@
 use irmodels_core::{
     calibration::European,
     g2::{Grid, G2},
-    Curve,
+    history, Curve,
 };
 use std::{env, fs, process::ExitCode};
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
+    let (date, args) = if args.first().is_some_and(|a| a == "--date") && args.len() >= 2 {
+        (Some(&args[1]), &args[2..])
+    } else {
+        (None, &args[..])
+    };
     if args.len() != 10 {
-        return Err("usage: irmodels CURVE_FILE A B SIGMA ETA RHO payer|receiver STRIKE DATES EXERCISE_INDICES|european (comma-separated lists, zero-based indices)".into());
+        return Err("usage: irmodels [--date YYYY-MM-DD] CURVE_FILE A B SIGMA ETA RHO payer|receiver STRIKE DATES EXERCISE_INDICES|european (comma-separated lists, zero-based indices)".into());
     }
     let number = |s: &str| s.parse::<f64>().map_err(|_| format!("invalid number {s}"));
     let data = fs::read_to_string(&args[0]).map_err(|e| e.to_string())?;
-    let mut nodes = Vec::new();
-    for line in data.lines().filter(|s| !s.trim().is_empty()) {
-        let mut cols = line.split_whitespace();
-        let t = number(cols.next().ok_or("missing time")?)?;
-        let df = number(cols.next().ok_or("missing discount")?)?;
-        if cols.next().is_some() {
-            return Err("expected two columns per line".into());
+    let curve = if let Some(date) = date {
+        history::read(&data)?
+            .into_iter()
+            .find(|r| r.date == *date)
+            .ok_or("curve date not found")?
+            .curve()?
+    } else {
+        let mut nodes = Vec::new();
+        for line in data.lines().filter(|s| !s.trim().is_empty()) {
+            let mut cols = line.split_whitespace();
+            let t = number(cols.next().ok_or("missing time")?)?;
+            let df = number(cols.next().ok_or("missing discount")?)?;
+            if cols.next().is_some() {
+                return Err("expected two columns per line".into());
+            }
+            nodes.push((t, df));
         }
-        nodes.push((t, df));
-    }
-    let curve = Curve::new(&nodes)?;
+        Curve::new(&nodes)?
+    };
     let m = G2 {
         a: number(&args[1])?,
         b: number(&args[2])?,

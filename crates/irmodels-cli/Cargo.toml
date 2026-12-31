@@ -6,6 +6,7 @@ license = "MIT"
 repository = "https://github.com/deluair/irmodels-rs"
 [dependencies]
 irmodels-core = { path = "../irmodels-core" }
+serde_json = "1"
 
 [[bin]]
 name = "irmodels"

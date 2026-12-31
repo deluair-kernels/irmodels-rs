@@ -94,11 +94,17 @@ pub trait Stopping {
     fn initial(&self) -> Vec<f64>;
     fn advance(&self, stage: usize, state: &mut [f64], rng: &mut Rng);
     fn reward(&self, stage: usize, state: &[f64]) -> f64;
+    /// Whether the fitted policy may exercise before the final decision.
+    fn can_exercise(&self, _reward: f64) -> bool {
+        true
+    }
     fn features(&self, stage: usize, state: &[f64]) -> [f64; 3];
 }
 
+pub mod batch;
 pub mod calibration;
 pub mod g2;
+pub mod history;
 pub mod market;
 pub mod mc;
 pub mod products;

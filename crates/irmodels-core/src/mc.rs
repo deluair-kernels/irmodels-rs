@@ -30,6 +30,7 @@ struct Policy {
     center: [f64; 3],
     scale: [f64; 3],
     beta: Row,
+    rank: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -94,33 +95,33 @@ impl Policy {
             *row = p.row(n.x);
         }
         rhs.copy_from_slice(cash);
-        p.beta = solve(design, rhs);
+        (p.beta, p.rank) = solve(design, rhs);
         p
     }
 }
 
 // Column-pivoted Householder QR. Drop dependent terms, common for
 // deterministic fixings, without squaring the condition number.
-fn solve(a: &mut [Row], y: &mut [f64]) -> Row {
-    let mut order: [usize; TERMS] = std::array::from_fn(|i| i);
+pub(crate) fn solve<const N: usize>(a: &mut [[f64; N]], y: &mut [f64]) -> ([f64; N], usize) {
+    let mut order: [usize; N] = std::array::from_fn(|i| i);
     let mut rank = 0;
     let mut threshold = 0.;
-    for k in 0..TERMS.min(a.len()) {
-        let mut norms = [0.; TERMS];
+    for k in 0..N.min(a.len()) {
+        let mut norms = [0.; N];
         for row in &a[k..] {
-            for j in k..TERMS {
+            for j in k..N {
                 norms[j] += row[j] * row[j];
             }
         }
         let mut pivot = k;
-        for j in k + 1..TERMS {
+        for j in k + 1..N {
             if norms[j] > norms[pivot] {
                 pivot = j;
             }
         }
         let norm = norms[pivot].sqrt();
         if k == 0 {
-            threshold = norm * f64::EPSILON * a.len().max(TERMS) as f64;
+            threshold = norm * f64::EPSILON * a.len().max(N) as f64;
         }
         if norm <= threshold {
             break;
@@ -132,17 +133,17 @@ fn solve(a: &mut [Row], y: &mut [f64]) -> Row {
         let diagonal = -norm.copysign(a[k][k]);
         a[k][k] -= diagonal;
         let denom = -diagonal * a[k][k];
-        let mut dots = [0.; TERMS];
+        let mut dots = [0.; N];
         let mut dy = 0.;
         for (row, b) in a[k..].iter().zip(&y[k..]) {
-            for j in k + 1..TERMS {
+            for j in k + 1..N {
                 dots[j] += row[k] * row[j];
             }
             dy += row[k] * b;
         }
         for (row, b) in a[k..].iter_mut().zip(&mut y[k..]) {
             let w = row[k] / denom;
-            for j in k + 1..TERMS {
+            for j in k + 1..N {
                 row[j] -= w * dots[j];
             }
             *b -= w * dy;
@@ -150,7 +151,7 @@ fn solve(a: &mut [Row], y: &mut [f64]) -> Row {
         a[k][k] = diagonal;
         rank += 1;
     }
-    let mut beta = [0.; TERMS];
+    let mut beta = [0.; N];
     for k in (0..rank).rev() {
         let mut b = y[k];
         for j in k + 1..rank {
@@ -158,7 +159,7 @@ fn solve(a: &mut [Row], y: &mut [f64]) -> Row {
         }
         beta[order[k]] = b / a[k][k];
     }
-    beta
+    (beta, rank)
 }
 
 fn train<P: Stopping>(p: &P, n: usize, start: &[f64], rng: &mut Rng) -> Result<Vec<Policy>> {
@@ -167,7 +168,12 @@ fn train<P: Stopping>(p: &P, n: usize, start: &[f64], rng: &mut Rng) -> Result<V
     if last == 0 {
         return Ok(policy);
     }
-    let mut states = vec![Node::default(); n.checked_mul(last).ok_or("path count overflow")?];
+    let count = n.checked_mul(last).ok_or("path count overflow")?;
+    let mut states = Vec::new();
+    states
+        .try_reserve_exact(count)
+        .map_err(|_| "training matrix too large")?;
+    states.resize(count, Node::default());
     let mut cash = vec![0.; n];
     let mut s = start.to_vec();
     for k in 0..n {
@@ -184,7 +190,7 @@ fn train<P: Stopping>(p: &P, n: usize, start: &[f64], rng: &mut Rng) -> Result<V
     for (fit, nodes) in policy.iter_mut().zip(states.chunks_exact(n)).rev() {
         *fit = Policy::fit(nodes, &cash, &mut a, &mut b);
         for (payment, node) in cash.iter_mut().zip(nodes) {
-            if fit.stop(*node)? {
+            if p.can_exercise(node.reward) && fit.stop(*node)? {
                 *payment = node.reward;
             }
         }
@@ -202,7 +208,7 @@ fn rollout<P: Stopping>(
     for (j, rule) in policy.iter().enumerate().skip(from) {
         p.advance(j, state, rng);
         let node = Node::read(p, j, state)?;
-        if rule.stop(node)? {
+        if p.can_exercise(node.reward) && rule.stop(node)? {
             return Ok(node.reward);
         }
     }
@@ -237,6 +243,157 @@ impl Moments {
 /// Each reward is in time-zero numeraire units including prior payments.
 /// The final stage settles unconditionally, including any lapse alternative.
 pub fn bounds<P: Stopping>(p: &P, config: Config) -> Result<Bounds> {
+    evaluate(p, config, |_, _| {}, &mut Vec::new())
+}
+
+/// Paired outer observations, in the stopping problem's reward convention.
+pub struct Diagnostics {
+    pub bounds: Bounds,
+    pub ranks: Vec<usize>,
+    pub paths: Vec<[f64; 2]>,
+}
+
+pub fn diagnostics<P: Stopping>(p: &P, config: Config) -> Result<Diagnostics> {
+    let mut paths = Vec::with_capacity(config.outer.min(65536));
+    let mut ranks = Vec::new();
+    let bounds = evaluate(p, config, |l, u| paths.push([l, u]), &mut ranks)?;
+    Ok(Diagnostics {
+        bounds,
+        ranks,
+        paths,
+    })
+}
+
+/// Inference on outer path means, conditional on the fitted policy.
+#[derive(Clone, Copy)]
+pub enum ErrorMethod<'a> {
+    Hc0,
+    Hc1,
+    Hc2,
+    Hc3,
+    Crv1(&'a [usize]),
+    Crv2(&'a [usize]),
+    Crv3(&'a [usize]),
+    Bartlett { lags: usize },
+    Bootstrap { draws: usize, seed: u64 },
+}
+
+impl Diagnostics {
+    /// Return standard errors for lower, upper and their paired difference.
+    pub fn standard_errors(&self, method: ErrorMethod<'_>) -> Result<[f64; 3]> {
+        use ErrorMethod::*;
+        let n = self.paths.len();
+        if n < 2 {
+            return Err("need at least two observations");
+        }
+        let count = n as f64;
+        let mut means = [0.; 3];
+        let mut rows: Vec<_> = self.paths.iter().map(|&[l, u]| [l, u, u - l]).collect();
+        for (i, row) in rows.iter().enumerate() {
+            for j in 0..3 {
+                means[j] += (row[j] - means[j]) / (i + 1) as f64;
+            }
+        }
+        for row in &mut rows {
+            for j in 0..3 {
+                row[j] -= means[j];
+            }
+        }
+        let mut var = [0.; 3];
+        match method {
+            Hc0 | Hc1 | Hc2 | Hc3 | Bartlett { .. } => {
+                let lags = if let Bartlett { lags } = method {
+                    lags
+                } else {
+                    0
+                };
+                if lags >= n {
+                    return Err("lag must be smaller than sample size");
+                }
+                for lag in 0..=lags {
+                    let weight = if lag == 0 {
+                        1.
+                    } else {
+                        2. * (1. - lag as f64 / (lags + 1) as f64)
+                    };
+                    for (x, y) in rows[lag..].iter().zip(&rows) {
+                        for j in 0..3 {
+                            var[j] += weight * x[j] * y[j];
+                        }
+                    }
+                }
+                // The leverage of every observation in an intercept-only fit is 1/n.
+                let denom = match method {
+                    Hc1 | Hc2 => count * (count - 1.),
+                    Hc3 => (count - 1.).powi(2),
+                    _ => count * count,
+                };
+                for v in &mut var {
+                    *v /= denom;
+                }
+            }
+            Crv1(ids) | Crv2(ids) | Crv3(ids) => {
+                if ids.len() != n {
+                    return Err("need one cluster per path");
+                }
+                let mut groups = std::collections::BTreeMap::new();
+                for (id, row) in ids.iter().zip(rows) {
+                    let (size, sum) = groups.entry(id).or_insert((0., [0.; 3]));
+                    *size += 1.;
+                    for j in 0..3 {
+                        sum[j] += row[j];
+                    }
+                }
+                let g = groups.len() as f64;
+                if g < 2. {
+                    return Err("need at least two clusters");
+                }
+                for (size, sum) in groups.values() {
+                    // CRV3 uses the delete-cluster difference from the full estimate.
+                    let factor = match method {
+                        Crv1(_) => g / (g - 1.) / count.powi(2),
+                        Crv2(_) => 1. / (count * (count - size)),
+                        _ => (g - 1.) / g / (count - size).powi(2),
+                    };
+                    for j in 0..3 {
+                        var[j] += factor * sum[j] * sum[j];
+                    }
+                }
+            }
+            Bootstrap { draws, seed } => {
+                if draws < 2 {
+                    return Err("need at least two bootstrap draws");
+                }
+                let mut rng = Rng::new(seed);
+                let mut moments: [Moments; 3] = std::array::from_fn(|_| Moments::default());
+                for b in 1..=draws {
+                    let mut sum = [0.; 3];
+                    for _ in 0..n {
+                        let row = rows[(rng.uniform() * count) as usize];
+                        for j in 0..3 {
+                            sum[j] += row[j];
+                        }
+                    }
+                    for j in 0..3 {
+                        moments[j].add(sum[j] / count, b)?;
+                    }
+                }
+                var = moments.map(|m| m.m2 / (draws - 1) as f64);
+            }
+        }
+        if var.iter().any(|v| !v.is_finite() || *v < 0.) {
+            return Err("invalid sampling variance");
+        }
+        Ok(var.map(f64::sqrt))
+    }
+}
+
+fn evaluate<P: Stopping>(
+    p: &P,
+    config: Config,
+    mut observe: impl FnMut(f64, f64),
+    ranks: &mut Vec<usize>,
+) -> Result<Bounds> {
     let Config {
         training,
         outer,
@@ -251,6 +408,7 @@ pub fn bounds<P: Stopping>(p: &P, config: Config) -> Result<Bounds> {
     // Offset by half the SplitMix64 period to keep outer paths independent of inner budgets.
     let mut nested = Rng::new(seed ^ (1 << 63));
     let policy = train(p, training, &start, &mut rng)?;
+    ranks.extend(policy.iter().map(|rule| rule.rank));
     let mut state = start.clone();
     let mut branch = start.clone();
     let mut lower = Moments::default();
@@ -277,7 +435,7 @@ pub fn bounds<P: Stopping>(p: &P, config: Config) -> Result<Bounds> {
             if !excess.is_finite() {
                 return Err("non-finite policy premium");
             }
-            if rule.stop(node)? {
+            if p.can_exercise(node.reward) && rule.stop(node)? {
                 first.get_or_insert(node.reward);
                 best = best.max(-compensator);
                 compensator += excess;
@@ -289,6 +447,7 @@ pub fn bounds<P: Stopping>(p: &P, config: Config) -> Result<Bounds> {
         let terminal = Node::read(p, policy.len(), &state)?.reward;
         let payment = first.unwrap_or(terminal);
         best = best.max(-compensator);
+        observe(payment, payment + best);
         lower.add(payment, k)?;
         upper.add(payment + best, k)?;
         gap.add(best, k)?;

@@ -4,6 +4,7 @@ use crate::{
     Model, Result, Rng, Stopping,
 };
 
+#[derive(Clone, Copy)]
 pub enum Product<'a> {
     Bermudan {
         exercise: &'a [usize],
@@ -97,6 +98,9 @@ impl<M: Model> Stopping for Deal<'_, M> {
         }
         d * value.max(0.)
     }
+    fn can_exercise(&self, reward: f64) -> bool {
+        !matches!(self.product, Product::Bermudan { .. }) || reward > 0.
+    }
     fn features(&self, j: usize, state: &[f64]) -> [f64; 3] {
         let (paid, s) = state.split_last().unwrap();
         let i = self.date(j);
@@ -115,8 +119,7 @@ impl<M: Model> Stopping for Deal<'_, M> {
     }
 }
 
-/// Bounds from the holder's perspective. The issuer minimizes redemption cost.
-pub fn price(m: &impl Model, product: Product<'_>, config: Config) -> Result<Bounds> {
+fn validate(m: &impl Model, product: Product<'_>) -> Result<()> {
     let n = m.times().len();
     let valid = |dates: &[usize]| {
         !dates.is_empty() && dates.windows(2).all(|d| d[0] < d[1]) && dates[dates.len() - 1] < n
@@ -155,17 +158,43 @@ pub fn price(m: &impl Model, product: Product<'_>, config: Config) -> Result<Bou
     if !ok {
         return Err("invalid product terms");
     }
-    let callable = matches!(product, Product::CallableRange { .. });
-    let b = bounds(&Deal { m, product }, config)?;
-    if callable {
-        Ok(Bounds {
-            lower: -b.upper,
-            upper: -b.lower,
-            lower_se: b.upper_se,
-            upper_se: b.lower_se,
-            gap_se: b.gap_se,
-        })
-    } else {
-        Ok(b)
+    Ok(())
+}
+
+fn holder(b: Bounds) -> Bounds {
+    Bounds {
+        lower: -b.upper,
+        upper: -b.lower,
+        lower_se: b.upper_se,
+        upper_se: b.lower_se,
+        gap_se: b.gap_se,
     }
+}
+
+/// Bounds from the holder's perspective. The issuer minimizes redemption cost.
+pub fn price(m: &impl Model, product: Product<'_>, config: Config) -> Result<Bounds> {
+    validate(m, product)?;
+    let b = bounds(&Deal { m, product }, config)?;
+    Ok(if matches!(product, Product::CallableRange { .. }) {
+        holder(b)
+    } else {
+        b
+    })
+}
+
+/// Retain paired outer payoffs and each decision's fitted regression rank.
+pub fn diagnostics(
+    m: &impl Model,
+    product: Product<'_>,
+    config: Config,
+) -> Result<crate::mc::Diagnostics> {
+    validate(m, product)?;
+    let mut report = crate::mc::diagnostics(&Deal { m, product }, config)?;
+    if matches!(product, Product::CallableRange { .. }) {
+        report.bounds = holder(report.bounds);
+        for pair in &mut report.paths {
+            *pair = [-pair[1], -pair[0]];
+        }
+    }
+    Ok(report)
 }

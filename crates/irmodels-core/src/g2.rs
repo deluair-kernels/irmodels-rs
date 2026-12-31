@@ -31,7 +31,7 @@ impl Default for Grid {
     }
 }
 
-fn loading(a: f64, t: f64) -> f64 {
+pub(crate) fn loading(a: f64, t: f64) -> f64 {
     if a == 0.0 {
         t
     } else {
@@ -80,8 +80,24 @@ impl G2 {
         Ok(())
     }
 
+    pub(crate) fn reduced(self) -> Self {
+        if self.a != self.b {
+            return self;
+        }
+        let independent = self.eta * ((1. - self.rho) * (1. + self.rho)).sqrt();
+        Self {
+            sigma: (self.sigma + self.rho * self.eta).hypot(independent),
+            eta: 0.,
+            rho: 0.,
+            ..self
+        }
+    }
+
     /// Variance of the time integral of the short rate from zero to t.
     pub fn variance(&self, t: f64) -> f64 {
+        if self.a == self.b {
+            return self.reduced().sigma.powi(2) * integrated(self.a, self.a, t);
+        }
         self.sigma * self.sigma * integrated(self.a, self.a, t)
             + self.eta * self.eta * integrated(self.b, self.b, t)
             + 2.0 * self.rho * self.sigma * self.eta * integrated(self.a, self.b, t)
@@ -110,6 +126,11 @@ impl G2 {
         grid: Grid,
     ) -> Result<f64> {
         self.validate()?;
+        if self.a == self.b && self.eta != 0. {
+            return self
+                .reduced()
+                .bermudan(curve, dates, exercise, strike, payer, grid);
+        }
         let n = grid.points;
         let last = *exercise.last().ok_or("no exercise dates")?;
         if dates.len() < 2
@@ -132,11 +153,18 @@ impl G2 {
 
         let h = dates[last];
         let ph = curve.df(h);
+        if !(ph.is_finite() && ph > 0.)
+            || dates
+                .iter()
+                .any(|&t| !(curve.df(t) > 0. && curve.df(t).is_finite()))
+        {
+            return Err("invalid discount on ADI schedule");
+        }
         let sign = if payer { 1.0 } else { -1.0 };
         let mid = n / 2;
         let dx = self.sigma * loading(2.0 * self.a, h).sqrt() * grid.stddevs / mid as f64;
         let dy = self.eta * loading(2.0 * self.b, h).sqrt() * grid.stddevs / mid as f64;
-        let mut values = vec![0.0; n * n];
+        let mut values = vec![0.0_f64; n * n];
         let mut payoff = vec![0.0; n * n];
         let mut temp = vec![0.0; n * n];
         let mut rhs = vec![0.0; n * n];
@@ -174,7 +202,7 @@ impl G2 {
                 }
             }
             for (v, &p) in values.iter_mut().zip(&payoff) {
-                if !p.is_finite() {
+                if !p.is_finite() || !v.is_finite() {
                     return Err("nonfinite exercise payoff");
                 }
                 *v = f64::max(*v, p);
