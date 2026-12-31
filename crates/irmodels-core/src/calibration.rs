@@ -77,27 +77,82 @@ impl European {
             sign: if payer { 1. } else { -1. },
         })
     }
-    /// Discounted pathwise payoff, also usable for tensor quadrature.
-    #[inline]
-    pub fn payoff(&self, x: f64, y: f64) -> f64 {
-        let mut pv = 0.;
-        for f in &self.flows {
-            pv += f.w * (-f.u * x - f.v * y).exp();
+    /// Tensor integration using identical (normal node, probability weight)
+    /// rules on both axes. Reuse (cash flow count + 1) * node count doubles.
+    pub fn tensor_price(&self, nodes: &[(f64, f64)], work: &mut [f64]) -> Result<f64> {
+        let n = nodes.len();
+        if n == 0
+            || work.len() / n <= self.flows.len()
+            || nodes.iter().any(|&(x, w)| !x.is_finite() || !w.is_finite())
+        {
+            return Err("invalid quadrature workspace");
         }
-        self.discount * (self.sign * (1. - pv)).max(0.)
+        let (row, ys) = work.split_at_mut(n);
+        for (f, values) in self.flows.iter().zip(ys.chunks_exact_mut(n)) {
+            for (out, &(y, _)) in values.iter_mut().zip(nodes) {
+                *out = (-f.v * y).exp();
+            }
+        }
+        let mut sum = 0.;
+        for &(x, wx) in nodes {
+            row.fill(0.);
+            // Fuse four rank-one updates per pass over the output row.
+            let (groups, tail) = self.flows.as_chunks::<4>();
+            for (group, block) in groups.iter().zip(ys.chunks_exact(4 * n)) {
+                let [a, b, c, d] = group.map(|f| f.w * (-f.u * x).exp());
+                let (u, rest) = block.split_at(n);
+                let (v, rest) = rest.split_at(n);
+                let (w, z) = rest.split_at(n);
+                for j in 0..n {
+                    row[j] = d.mul_add(
+                        z[j],
+                        c.mul_add(w[j], b.mul_add(v[j], a.mul_add(u[j], row[j]))),
+                    );
+                }
+            }
+            for (f, values) in tail.iter().zip(ys[groups.len() * 4 * n..].chunks_exact(n)) {
+                let a = f.w * (-f.u * x).exp();
+                for (p, &v) in row.iter_mut().zip(values) {
+                    *p = a.mul_add(v, *p);
+                }
+            }
+            for (&p, &(_, wy)) in row.iter().zip(nodes) {
+                sum += wx * wy * (self.sign * (1. - p)).max(0.);
+            }
+        }
+        let value = self.discount * sum;
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err("nonfinite tensor price")
+        }
     }
     pub fn price(&self) -> Result<f64> {
+        // Align the conditioning direction with the bisector of the shortest
+        // and longest bond loadings. Their angle is monotone in maturity.
+        let angle = |f: &Flow| f.u.atan2(f.v);
+        let (sin, cos) =
+            (0.5 * (angle(&self.flows[0]) + angle(self.flows.last().unwrap()))).sin_cos();
+        let rotated: Vec<_> = self
+            .flows
+            .iter()
+            .map(|f| Flow {
+                w: f.w,
+                u: cos * f.u - sin * f.v,
+                v: sin * f.u + cos * f.v,
+            })
+            .collect();
         let mut work = vec![0.; self.flows.len()];
         let mut total = 0.;
         // Conditional exercise is monotone in the independent residual.
         for i in -96..=96 {
             let x = i as f64 / 12.;
-            for (w, f) in work.iter_mut().zip(&self.flows) {
+            for (w, f) in work.iter_mut().zip(&rotated) {
                 *w = f.w * (-f.u * x).exp();
             }
             let value = |y: f64| {
                 work.iter()
-                    .zip(&self.flows)
+                    .zip(&rotated)
                     .map(|(w, f)| w * (-f.v * y).exp())
                     .sum::<f64>()
             };
@@ -110,7 +165,7 @@ impl European {
                 let mut y = 0.;
                 for _ in 0..55 {
                     let (mut p, mut slope) = (0., 0.);
-                    for (w, f) in work.iter().zip(&self.flows) {
+                    for (w, f) in work.iter().zip(&rotated) {
                         let z = w * (-f.v * y).exp();
                         p += z;
                         slope += z * f.v;
@@ -135,7 +190,7 @@ impl European {
             }
             let y = (lo + hi) * 0.5;
             let mut pv = phi(-self.sign * y);
-            for (w, f) in work.iter().zip(&self.flows) {
+            for (w, f) in work.iter().zip(&rotated) {
                 pv -= w * (0.5 * f.v * f.v).exp() * phi(-self.sign * (y + f.v));
             }
             total += self.sign * pv * (-0.5 * x * x).exp();
@@ -209,6 +264,9 @@ pub fn calibrate(
     let weight = quotes.iter().map(|q| q.weight).sum::<f64>();
     if !(initial.a > 0.
         && initial.b > 0.
+        && initial.sigma > 0.
+        && initial.eta > 0.
+        && initial.rho.abs() < 1.
         && tolerance > 0.
         && tolerance.is_finite()
         && weight.is_finite())

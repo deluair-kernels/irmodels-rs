@@ -175,3 +175,35 @@ fn deterministic_issuer_call_and_cms() {
     let r = (curve.df(1.) - curve.df(4.)) / (curve.df(2.) + curve.df(3.) + curve.df(4.));
     assert!((cms.lower - curve.df(1.) * (r - (curve.df(1.) / curve.df(2.) - 1.))).abs() < 1e-13);
 }
+
+#[test]
+fn range_uses_realized_rfr_and_frozen_lmm_fixings() {
+    let (curve, _) = inputs();
+    let forward = 1. / curve.df(1.) - 1.;
+    // Linear in-arrears decay gives integrated log variance sigma² / 3.
+    let sigma = 0.3;
+    let median = forward * (-sigma * sigma / 6.0_f64).exp();
+    let m = Fmm::new(
+        &curve,
+        &[0., 1.],
+        &[vec![sigma]],
+        Sabr {
+            shift: 0.,
+            beta: 1.,
+            nu: 0.,
+            leverage: vec![0.],
+        },
+        1,
+    )
+    .unwrap();
+    let payoff = || Product::CallableRange {
+        calls: &[1],
+        low: 0.,
+        high: median,
+        coupon: 0.1,
+    };
+    let rfr = price(&m, payoff(), CONFIG).unwrap();
+    assert!((rfr.lower - 1.05 * curve.df(1.)).abs() < 5. * rfr.lower_se);
+    let lmm = price(&m.fixing_in_advance(), payoff(), CONFIG).unwrap();
+    assert!((lmm.lower - curve.df(1.)).abs() < 1e-14);
+}

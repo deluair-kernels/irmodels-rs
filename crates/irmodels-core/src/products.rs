@@ -18,7 +18,7 @@ pub enum Product<'a> {
         second_end: usize,
         strike: f64,
     },
-    /// Observe the one-period forward at reset. Pay each coupon in arrears.
+    /// Observe each model fixing in [low, high). Pay each coupon in arrears.
     /// Include maturity as the last call. Redemption is at par after coupon.
     CallableRange {
         calls: &'a [usize],
@@ -40,16 +40,6 @@ impl<M: Model> Deal<'_, M> {
             Product::CallableRange { calls, .. } => calls[j],
         }
     }
-    fn swap(&self, i: usize, end: usize, s: &[f64]) -> (f64, f64) {
-        let times = self.m.times();
-        let mut a = 0.;
-        let mut p = 1.;
-        for j in i + 1..=end {
-            p = self.m.bond(i, j, s);
-            a += (times[j] - times[j - 1]) * p;
-        }
-        ((1. - p) / a, a)
-    }
 }
 impl<M: Model> Stopping for Deal<'_, M> {
     fn stages(&self) -> usize {
@@ -67,22 +57,19 @@ impl<M: Model> Stopping for Deal<'_, M> {
     fn advance(&self, j: usize, state: &mut [f64], rng: &mut Rng) {
         let (paid, s) = state.split_last_mut().unwrap();
         for i in (if j == 0 { 0 } else { self.date(j - 1) })..self.date(j) {
-            let mut payment = 0.;
             if let Product::CallableRange {
                 low, high, coupon, ..
             } = self.product
             {
-                let dt = self.m.times()[i + 1] - self.m.times()[i];
-                let r = (1. / self.m.bond(i, i + 1, s) - 1.) / dt;
+                let r = self.m.step_fixing(i, s, rng);
                 if !r.is_finite() {
-                    payment = f64::NAN
+                    *paid = f64::NAN
                 } else if low <= r && r < high {
-                    payment = coupon * dt;
+                    let dt = self.m.times()[i + 1] - self.m.times()[i];
+                    *paid += coupon * dt * self.m.deflator(i + 1, s);
                 }
-            }
-            self.m.step(i, s, rng);
-            if payment != 0. {
-                *paid += payment * self.m.deflator(i + 1, s);
+            } else {
+                self.m.step(i, s, rng)
             }
         }
     }
@@ -94,7 +81,7 @@ impl<M: Model> Stopping for Deal<'_, M> {
             Product::Bermudan {
                 end, strike, payer, ..
             } => {
-                let (r, a) = self.swap(i, end, s);
+                let (r, a) = self.m.swap(i, end, s);
                 (if payer { r - strike } else { strike - r }) * a
             }
             Product::CmsSpread {
@@ -102,7 +89,7 @@ impl<M: Model> Stopping for Deal<'_, M> {
                 second_end,
                 strike,
                 ..
-            } => self.swap(i, first_end, s).0 - self.swap(i, second_end, s).0 - strike,
+            } => self.m.swap(i, first_end, s).0 - self.m.swap(i, second_end, s).0 - strike,
             Product::CallableRange { .. } => return -paid - d,
         };
         if !value.is_finite() {
@@ -115,12 +102,12 @@ impl<M: Model> Stopping for Deal<'_, M> {
         let i = self.date(j);
         match self.product {
             Product::Bermudan { end, .. } => {
-                let (rate, a) = self.swap(i, end, s);
-                [rate, self.swap(i, i + 1, s).0, a * self.m.deflator(i, s)]
+                let (rate, a) = self.m.swap(i, end, s);
+                [rate, self.m.swap(i, i + 1, s).0, a * self.m.deflator(i, s)]
             }
             Product::CallableRange { calls, .. } if j + 1 < calls.len() => [
-                self.swap(i, *calls.last().unwrap(), s).0,
-                self.swap(i, i + 1, s).0,
+                self.m.swap(i, *calls.last().unwrap(), s).0,
+                self.m.swap(i, i + 1, s).0,
                 *paid + self.m.deflator(i, s),
             ],
             _ => [0.; 3],

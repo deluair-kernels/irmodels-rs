@@ -112,11 +112,24 @@ impl Model for Fmm {
     fn initial(&self) -> Vec<f64> {
         self.initial.clone()
     }
+    fn step_fixing(&self, i: usize, state: &mut [f64], rng: &mut Rng) -> f64 {
+        self.step(i, state, rng);
+        state[i]
+    }
     fn bond(&self, i: usize, j: usize, state: &[f64]) -> f64 {
         1. / self.delta[i..j]
             .iter()
             .zip(&state[i..j])
             .fold(1., |p, (d, f)| p * (1. + d * f))
+    }
+    fn swap(&self, i: usize, end: usize, s: &[f64]) -> (f64, f64) {
+        let mut annuity = 0.;
+        let mut inverse = 1.;
+        for (&delta, &rate) in self.delta[i..end].iter().zip(&s[i..end]) {
+            inverse *= 1. + delta * rate;
+            annuity += delta / inverse;
+        }
+        ((1. - 1. / inverse) / annuity, annuity)
     }
     fn deflator(&self, i: usize, state: &[f64]) -> f64 {
         self.terminal / self.bond(i, self.delta.len(), state)

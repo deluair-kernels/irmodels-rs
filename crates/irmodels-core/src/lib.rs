@@ -65,7 +65,25 @@ pub trait Model {
     fn times(&self) -> &[f64];
     fn initial(&self) -> Vec<f64>;
     fn step(&self, i: usize, state: &mut [f64], rng: &mut Rng);
+    /// Advance one period and return its index fixing. Default is a reset in advance.
+    fn step_fixing(&self, i: usize, state: &mut [f64], rng: &mut Rng) -> f64 {
+        let fixing =
+            (1. / self.bond(i, i + 1, state) - 1.) / (self.times()[i + 1] - self.times()[i]);
+        self.step(i, state, rng);
+        fixing
+    }
     fn bond(&self, i: usize, j: usize, state: &[f64]) -> f64;
+    /// Par rate and annuity for the grid coupons from i to end.
+    fn swap(&self, i: usize, end: usize, s: &[f64]) -> (f64, f64) {
+        let times = self.times();
+        let mut a = 0.;
+        let mut p = 1.;
+        for j in i + 1..=end {
+            p = self.bond(i, j, s);
+            a += (times[j] - times[j - 1]) * p;
+        }
+        ((1. - p) / a, a)
+    }
     /// Initial numeraire divided by the current numeraire.
     fn deflator(&self, i: usize, state: &[f64]) -> f64;
 }
