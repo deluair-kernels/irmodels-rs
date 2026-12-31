@@ -78,3 +78,9 @@ pub trait Stopping {
     fn reward(&self, stage: usize, state: &[f64]) -> f64;
     fn features(&self, stage: usize, state: &[f64]) -> [f64; 3];
 }
+
+pub mod calibration;
+pub mod g2;
+pub mod market;
+pub mod mc;
+pub mod products;
